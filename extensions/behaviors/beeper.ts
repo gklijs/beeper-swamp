@@ -2,10 +2,10 @@
  * Beeper Desktop behavior for swamp.
  *
  * Talks to the Beeper Desktop local HTTP API (default
- * `http://127.0.0.1:23373`) to probe account health, list chats, read recent
- * messages, send a message, and inspect the access token. Use it to deliver
- * workflow alerts into any chat Beeper bridges (WhatsApp, Signal, Telegram,
- * iMessage, and more) or to pull cross-network message history into a repo.
+ * `http://127.0.0.1:23373`) to probe account health, list and search chats,
+ * inspect chat details, read/search/send/edit/delete messages, react to
+ * messages, triage chats (mark read, archive, reminders), broadcast with a
+ * persistent retry outbox, and introspect the access token.
  *
  * @module
  */
@@ -47,11 +47,46 @@ const BeeperGlobalArgsSchema = z.object({
 /** Resolved global arguments. */
 type BeeperGlobalArgs = z.infer<typeof BeeperGlobalArgsSchema>;
 
+/** Shared execution context passed by swamp to behavior methods. */
+interface BeeperMethodContext {
+  globalArgs: BeeperGlobalArgs;
+  logger: {
+    info(msg: string, ...args: unknown[]): void;
+    warning?(msg: string, ...args: unknown[]): void;
+  };
+  writeResource: (
+    specName: string,
+    name: string,
+    data: Record<string, unknown>,
+  ) => Promise<{ name: string }>;
+  readResource?: (
+    name: string,
+    version?: number,
+  ) => Promise<Record<string, unknown> | null>;
+  signal?: AbortSignal;
+}
+
 /** One connected account as reported by the Beeper API. */
 const AccountSchema = z.object({
   accountID: z.string(),
   network: z.string(),
   status: z.string(),
+});
+
+/** One chat participant as reported by the Beeper API. */
+const ParticipantSchema = z.object({
+  id: z.string(),
+  fullName: z.string().optional(),
+  username: z.string().optional(),
+  isSelf: z.boolean(),
+  isAdmin: z.boolean(),
+  cannotMessage: z.boolean(),
+});
+
+/** Chat reminder metadata as reported by the Beeper API. */
+const ReminderInfoSchema = z.object({
+  remindAt: z.string(),
+  dismissOnIncomingMessage: z.boolean(),
 });
 
 /** One chat summary as reported by the Beeper API. */
@@ -66,6 +101,19 @@ const ChatSchema = z.object({
   isMuted: z.boolean(),
   isArchived: z.boolean(),
   lastActivity: z.string().optional(),
+});
+
+/** Detailed chat record returned by `getChat` and `markChatRead`. */
+const ChatDetailSchema = ChatSchema.extend({
+  isPinned: z.boolean(),
+  isLowPriority: z.boolean(),
+  isMarkedUnread: z.boolean(),
+  isReadOnly: z.boolean(),
+  unreadMentionsCount: z.number().int(),
+  reminder: ReminderInfoSchema.optional(),
+  participants: z.array(ParticipantSchema),
+  participantTotal: z.number().int(),
+  fetchedAt: z.string(),
 });
 
 /** One message as reported by the Beeper API. */
@@ -94,7 +142,7 @@ const HealthSchema = z.object({
   checkedAt: z.string(),
 });
 
-/** Output of the `listChats` method. */
+/** Output of the `listChats` and `searchChats` methods. */
 const ChatsSchema = z.object({
   chats: z.array(ChatSchema),
   count: z.number().int(),
@@ -124,6 +172,38 @@ const SentMessageSchema = z.object({
   sentAt: z.string(),
 });
 
+/** Output of the `editMessage` and `deleteMessage` methods. */
+const MessageUpdateSchema = z.object({
+  chatID: z.string(),
+  messageID: z.string(),
+  action: z.enum(["edit", "delete"]),
+  text: z.string().optional(),
+  forEveryone: z.boolean().optional(),
+  alreadyDeleted: z.boolean().optional(),
+  editedTimestamp: z.string().optional(),
+  performedAt: z.string(),
+});
+
+/** Output of the `addReaction` method. */
+const ReactionSchema = z.object({
+  chatID: z.string(),
+  messageID: z.string(),
+  reactionKey: z.string(),
+  success: z.boolean(),
+  transactionID: z.string().optional(),
+  reactedAt: z.string(),
+});
+
+/** Output of chat triage actions (`archiveChat`, `setReminder`, `clearReminder`). */
+const ChatActionSchema = z.object({
+  chatID: z.string(),
+  action: z.enum(["archive", "unarchive", "setReminder", "clearReminder"]),
+  remindAt: z.string().optional(),
+  dismissOnIncomingMessage: z.boolean().optional(),
+  alreadyCleared: z.boolean().optional(),
+  performedAt: z.string(),
+});
+
 /** Output of the `searchMessages` method. */
 const SearchResultsSchema = z.object({
   query: z.string(),
@@ -150,16 +230,18 @@ const BroadcastSchema = z.object({
   sentAt: z.string(),
 });
 
+/** One queued message stored in the `outbox` resource. */
+const QueuedMessageSchema = z.object({
+  chatID: z.string(),
+  text: z.string(),
+  replyToMessageID: z.string().optional(),
+  queuedAt: z.string(),
+  lastError: z.string().optional(),
+});
+
 /** Output of the `queueMessage` / `flushQueue` methods. */
 const QueueSchema = z.object({
-  text: z.string().optional(),
-  pending: z.array(z.object({
-    chatID: z.string(),
-    text: z.string(),
-    replyToMessageID: z.string().optional(),
-    queuedAt: z.string(),
-    lastError: z.string().optional(),
-  })),
+  pending: z.array(QueuedMessageSchema),
   flushed: z.array(SentMessageSchema).optional(),
   failed: z.array(z.object({
     chatID: z.string(),
@@ -197,6 +279,60 @@ const ListChatsArgsSchema = z.object({
   ),
 });
 
+/** Arguments for `searchChats` (`GET /v1/chats/search`). */
+const SearchChatsArgsSchema = z.object({
+  query: z.string().min(1).optional().describe(
+    "Literal words to match against chat title, network, or participant names.",
+  ),
+  inbox: z.enum(["primary", "low-priority", "archive"]).optional().describe(
+    "Filter by Beeper inbox bucket.",
+  ),
+  type: z.enum(["single", "group", "any"]).optional().describe(
+    "Filter by direct message (`single`), group (`group`), or `any`.",
+  ),
+  scope: z.enum(["titles", "participants"]).optional().describe(
+    "Search scope: `titles` (title + network) or `participants`.",
+  ),
+  includeMuted: z.boolean().optional().describe(
+    "Include muted chats (defaults to true on Beeper).",
+  ),
+  unreadOnly: z.boolean().optional().describe(
+    "When true, return only chats with unread messages.",
+  ),
+  labelID: z.string().min(1).optional().describe(
+    "Only include chats carrying this Beeper label ID.",
+  ),
+  accountIDs: z.array(z.string().min(1)).optional().describe(
+    "Limit results to specific account IDs.",
+  ),
+  lastActivityAfter: z.string().optional().describe(
+    "ISO-8601 lower bound on chat last activity.",
+  ),
+  lastActivityBefore: z.string().optional().describe(
+    "ISO-8601 upper bound on chat last activity.",
+  ),
+  limit: z.number().int().min(1).max(200).default(50).describe(
+    "Chats per page (Beeper maximum is 200).",
+  ),
+  maxChats: z.number().int().min(1).max(1_000).default(200).describe(
+    "Overall cap across pages; sets `truncated` when reached.",
+  ),
+  cursor: z.string().optional().describe("Opaque pagination cursor."),
+  direction: z.enum(["after", "before"]).optional().describe(
+    "Pagination direction used with `cursor`.",
+  ),
+});
+
+/** Arguments for `getChat` (`GET /v1/chats/{chatID}`). */
+const GetChatArgsSchema = z.object({
+  chatID: z.string().min(1).optional().describe(
+    "Chat to inspect; falls back to globalArguments.defaultChatID.",
+  ),
+  maxParticipantCount: z.number().int().min(-1).max(500).optional().describe(
+    "Maximum participants to return (-1 for all, 0-500, default 100).",
+  ),
+});
+
 /** Arguments for `listMessages`. */
 const ListMessagesArgsSchema = z.object({
   chatID: z.string().min(1).optional().describe(
@@ -222,6 +358,82 @@ const SendMessageArgsSchema = z.object({
   ),
 });
 
+/** Arguments for `editMessage` (`PUT /v1/chats/{chatID}/messages/{messageID}`). */
+const EditMessageArgsSchema = z.object({
+  chatID: z.string().min(1).optional().describe(
+    "Chat containing the message; falls back to globalArguments.defaultChatID.",
+  ),
+  messageID: z.string().min(1).describe("Final message ID to edit."),
+  text: z.string().min(1).describe("Updated message text."),
+});
+
+/** Arguments for `deleteMessage` (`DELETE /v1/chats/{chatID}/messages/{messageID}`). */
+const DeleteMessageArgsSchema = z.object({
+  chatID: z.string().min(1).optional().describe(
+    "Chat containing the message; falls back to globalArguments.defaultChatID.",
+  ),
+  messageID: z.string().min(1).describe(
+    "Final message ID to delete (pending IDs are not accepted).",
+  ),
+  forEveryone: z.boolean().optional().describe(
+    "Request deletion for everyone when the network supports it.",
+  ),
+});
+
+/** Arguments for `addReaction` (`POST /v1/chats/{chatID}/messages/{messageID}/reactions`). */
+const AddReactionArgsSchema = z.object({
+  chatID: z.string().min(1).optional().describe(
+    "Chat containing the message; falls back to globalArguments.defaultChatID.",
+  ),
+  messageID: z.string().min(1).describe("Message ID to react to."),
+  reactionKey: z.string().min(1).describe(
+    "Emoji, shortcode, or custom emoji key (for example `✅`).",
+  ),
+  transactionID: z.string().min(1).optional().describe(
+    "Optional deduplication and send-tracking transaction ID.",
+  ),
+});
+
+/** Arguments for `markChatRead` (`POST /v1/chats/{chatID}/read`). */
+const MarkChatReadArgsSchema = z.object({
+  chatID: z.string().min(1).optional().describe(
+    "Chat to mark as read; falls back to globalArguments.defaultChatID.",
+  ),
+  messageID: z.string().min(1).optional().describe(
+    "Optional message ID to mark read through.",
+  ),
+});
+
+/** Arguments for `archiveChat` (`POST /v1/chats/{chatID}/archive`). */
+const ArchiveChatArgsSchema = z.object({
+  chatID: z.string().min(1).optional().describe(
+    "Chat to archive or unarchive; falls back to globalArguments.defaultChatID.",
+  ),
+  archived: z.boolean().default(true).describe(
+    "True to move to Archive, false to move back to inbox.",
+  ),
+});
+
+/** Arguments for `setReminder` (`POST /v1/chats/{chatID}/reminders`). */
+const SetReminderArgsSchema = z.object({
+  chatID: z.string().min(1).optional().describe(
+    "Chat to set a reminder on; falls back to globalArguments.defaultChatID.",
+  ),
+  remindAt: z.string().min(1).describe(
+    "ISO-8601 timestamp when the reminder should trigger.",
+  ),
+  dismissOnIncomingMessage: z.boolean().optional().describe(
+    "Cancel the reminder if someone sends a message in the chat.",
+  ),
+});
+
+/** Arguments for `clearReminder` (`DELETE /v1/chats/{chatID}/reminders`). */
+const ClearReminderArgsSchema = z.object({
+  chatID: z.string().min(1).optional().describe(
+    "Chat whose reminder to clear; falls back to globalArguments.defaultChatID.",
+  ),
+});
+
 /** Arguments for `searchMessages` (`GET /v1/messages/search`). */
 const SearchMessagesArgsSchema = z.object({
   query: z.string().min(1).describe("Literal word to search for."),
@@ -233,6 +445,9 @@ const SearchMessagesArgsSchema = z.object({
   ),
   accountIDs: z.array(z.string().min(1)).optional().describe(
     "Limit to specific account IDs.",
+  ),
+  chatType: z.enum(["group", "single"]).optional().describe(
+    "Filter by `group` or `single` chats.",
   ),
   sender: z.string().min(1).optional().describe(
     '"me", "others", or a user ID.',
@@ -255,7 +470,7 @@ const BroadcastArgsSchema = z.object({
     "Message ID to reply to (same value used for every chat).",
   ),
   queueOnFailure: z.boolean().default(true).describe(
-    "Queue chats that fail with a transient error for later flushQueue.",
+    "Append chats that fail with a transient error to the outbox for later flushQueue.",
   ),
 });
 
@@ -275,23 +490,18 @@ const FlushQueueArgsSchema = z.object({
   maxFlush: z.number().int().min(1).max(100).default(25).describe(
     "Maximum queued messages to attempt per call.",
   ),
-});
-
-/** One queued message stored in the `outbox` resource. */
-const QueuedMessageSchema = z.object({
-  chatID: z.string(),
-  text: z.string(),
-  replyToMessageID: z.string().optional(),
-  queuedAt: z.string(),
-  lastError: z.string().optional(),
+  pending: z.array(QueuedMessageSchema).optional().describe(
+    "Optional explicit queue entries; defaults to reading stored entries from the `outbox` resource.",
+  ),
 });
 
 /** HTTP options for one Beeper request. */
 interface BeeperRequestOptions {
-  method: "GET" | "POST";
+  method: "GET" | "POST" | "PUT" | "DELETE";
   body?: string;
   contentType?: string;
   retryOnThrottle?: boolean;
+  allowNotFound?: boolean;
 }
 
 /** Minimal shape shared by the Beeper list envelopes. */
@@ -338,7 +548,7 @@ function httpError(status: number, path: string, body: string): string {
       "Check globalArguments.accessToken and that it is enabled in Beeper Desktop -> Settings -> Developers.";
   }
   if (status === 404) {
-    return `Beeper Desktop API returned 404 for ${path}. Check the chat ID. Response: ${detail}`;
+    return `Beeper Desktop API returned 404 for ${path}. Check the chat or message ID. Response: ${detail}`;
   }
   if (status >= 500) {
     return `Beeper Desktop API returned ${status} for ${path} (transient). Response: ${detail}`;
@@ -363,6 +573,9 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** Sentinel returned when `allowNotFound` is set and the API returns 404. */
+const NOT_FOUND = Symbol("NOT_FOUND");
+
 /**
  * Perform an authenticated request against the Beeper Desktop API.
  *
@@ -370,7 +583,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
  * @param path - Path beginning with `/`.
  * @param options - Method, body and retry behaviour.
  * @param signal - Optional abort signal from the method context.
- * @returns Parsed JSON, or `null` for an empty body.
+ * @returns Parsed JSON, `null` for an empty body, or `NOT_FOUND` on allowed 404.
  */
 async function beeperRequest(
   globalArgs: BeeperGlobalArgs,
@@ -428,6 +641,9 @@ async function beeperRequest(
       continue;
     }
 
+    if (response.status === 404 && options.allowNotFound) {
+      return NOT_FOUND;
+    }
     if (!response.ok) {
       throw new Error(httpError(response.status, path, text));
     }
@@ -528,17 +744,27 @@ function asListEnvelope(payload: unknown, path: string): BeeperListEnvelope {
 }
 
 /**
- * Derive a storage-safe instance name from a chat ID.
+ * Sanitize an arbitrary identifier into a portable swamp resource slug.
+ *
+ * @param value - Raw identifier.
+ * @returns A safe slug containing only ASCII letters, digits, `.`, `_`, `-`.
+ */
+function safeSlug(value: string): string {
+  const slug = value.replace(/[^A-Za-z0-9._-]+/g, "_").replace(
+    /^[_.-]+|[_.-]+$/g,
+    "",
+  ).slice(0, 80);
+  return slug || "unknown";
+}
+
+/**
+ * Derive a storage-safe instance name for chat messages.
  *
  * @param chatID - Raw chat ID.
  * @returns A slug suitable for a resource instance name.
  */
 function chatInstanceName(chatID: string): string {
-  const slug = chatID.replace(/[^A-Za-z0-9._-]+/g, "_").replace(
-    /^_+|_+$/g,
-    "",
-  ).slice(0, 80);
-  return `chat-${slug || "unknown"}`;
+  return `chat-${safeSlug(chatID)}`;
 }
 
 /**
@@ -562,17 +788,120 @@ function resolveChatID(
 }
 
 /**
+ * Compute the next cursor and direction for paginated Beeper routes.
+ *
+ * Preserves `"after"` traversal (using `newestCursor`) so callers polling
+ * forward do not silently reverse direction on page 2.
+ *
+ * @param envelope - Current page envelope.
+ * @param direction - Active pagination direction, if any.
+ * @param previousCursor - Cursor sent on the current page.
+ * @returns Next cursor and direction, or `undefined` cursor when paging ends.
+ */
+function nextPageCursor(
+  envelope: BeeperListEnvelope,
+  direction: "after" | "before" | undefined,
+  previousCursor: string | undefined,
+): { cursor: string | undefined; direction: "after" | "before" } {
+  const activeDirection: "after" | "before" = direction ?? "before";
+  const nextCursor = activeDirection === "after"
+    ? envelope.newestCursor
+    : envelope.oldestCursor;
+  if (!nextCursor || nextCursor === previousCursor) {
+    return { cursor: undefined, direction: activeDirection };
+  }
+  return { cursor: nextCursor, direction: activeDirection };
+}
+
+/**
+ * Parse one chat summary record into the ChatSchema shape.
+ *
+ * @param chat - Raw chat record from the API.
+ * @returns Normalized chat summary.
+ */
+function parseChat(chat: Record<string, unknown>): z.infer<typeof ChatSchema> {
+  return {
+    id: readString(chat, "id") ?? "",
+    localChatID: readString(chat, "localChatID"),
+    accountID: readString(chat, "accountID") ?? "",
+    network: readString(chat, "network") ?? "unknown",
+    title: readString(chat, "title"),
+    type: readString(chat, "type"),
+    unreadCount: readInt(chat, "unreadCount") ?? 0,
+    isMuted: readBoolean(chat, "isMuted"),
+    isArchived: readBoolean(chat, "isArchived"),
+    lastActivity: readString(chat, "lastActivity"),
+  };
+}
+
+/**
+ * Parse a full chat response into the ChatDetailSchema shape.
+ *
+ * @param chat - Raw chat object from the API.
+ * @param fetchedAt - ISO-8601 fetch timestamp.
+ * @returns Normalized detailed chat record.
+ */
+function parseChatDetail(
+  chat: Record<string, unknown>,
+  fetchedAt: string,
+): z.infer<typeof ChatDetailSchema> {
+  const participantsBox = asRecord(chat.participants);
+  const rawParticipants = Array.isArray(participantsBox?.items)
+    ? participantsBox.items
+    : [];
+  const participants = rawParticipants
+    .map((item) => asRecord(item))
+    .filter((item): item is Record<string, unknown> => item !== null)
+    .map((user) => ({
+      id: readString(user, "id") ?? "",
+      fullName: readString(user, "fullName"),
+      username: readString(user, "username"),
+      isSelf: readBoolean(user, "isSelf"),
+      isAdmin: readBoolean(user, "isAdmin"),
+      cannotMessage: readBoolean(user, "cannotMessage"),
+    }));
+  const rawReminder = asRecord(chat.reminder);
+  const remindAt = rawReminder
+    ? readString(rawReminder, "remindAt")
+    : undefined;
+  const reminder = remindAt
+    ? {
+      remindAt,
+      dismissOnIncomingMessage: readBoolean(
+        rawReminder!,
+        "dismissOnIncomingMessage",
+      ),
+    }
+    : undefined;
+  return {
+    ...parseChat(chat),
+    isPinned: readBoolean(chat, "isPinned"),
+    isLowPriority: readBoolean(chat, "isLowPriority"),
+    isMarkedUnread: readBoolean(chat, "isMarkedUnread"),
+    isReadOnly: readBoolean(chat, "isReadOnly"),
+    unreadMentionsCount: readInt(chat, "unreadMentionsCount") ?? 0,
+    reminder,
+    participants,
+    participantTotal:
+      (participantsBox ? readInt(participantsBox, "total") : undefined) ??
+        participants.length,
+    fetchedAt,
+  };
+}
+
+/**
  * Parse one message record into the MessageSchema shape.
  *
  * @param message - Raw message record from the API.
- * @returns The normalized message, or `null` when it has no ID.
+ * @param includeChatID - Whether to retain `chatID` (for cross-chat search).
+ * @returns The normalized message.
  */
 function parseMessage(
   message: Record<string, unknown>,
+  includeChatID = false,
 ): Record<string, unknown> {
-  return {
+  const parsed: Record<string, unknown> = {
     id: readString(message, "id") ?? "",
-    chatID: readString(message, "chatID"),
     senderID: readString(message, "senderID") ?? "",
     senderName: readString(message, "senderName"),
     timestamp: readString(message, "timestamp") ?? "",
@@ -583,6 +912,10 @@ function parseMessage(
     isHidden: readBoolean(message, "isHidden"),
     linkedMessageID: readString(message, "linkedMessageID"),
   };
+  if (includeChatID) {
+    parsed.chatID = readString(message, "chatID");
+  }
+  return parsed;
 }
 
 /**
@@ -601,7 +934,7 @@ async function postText(
   text: string,
   replyToMessageID: string | undefined,
   signal?: AbortSignal,
-): Promise<Record<string, unknown>> {
+): Promise<z.infer<typeof SentMessageSchema>> {
   const body: Record<string, unknown> = { text };
   if (replyToMessageID) {
     body.replyToMessageID = replyToMessageID;
@@ -632,6 +965,32 @@ async function postText(
 }
 
 /**
+ * Read currently queued outbox messages from stored state.
+ *
+ * @param context - Method execution context.
+ * @returns Validated pending entries, or an empty array when no outbox exists.
+ */
+async function readPendingOutbox(
+  context: BeeperMethodContext,
+): Promise<z.infer<typeof QueuedMessageSchema>[]> {
+  if (!context.readResource) {
+    return [];
+  }
+  const stored = await context.readResource("outbox");
+  if (!stored || !Array.isArray(stored.pending)) {
+    return [];
+  }
+  const entries: z.infer<typeof QueuedMessageSchema>[] = [];
+  for (const raw of stored.pending) {
+    const parsed = QueuedMessageSchema.safeParse(raw);
+    if (parsed.success) {
+      entries.push(parsed.data);
+    }
+  }
+  return entries;
+}
+
+/**
  * Decide whether a send error is transient (worth queueing for retry).
  *
  * @param message - Error message from postText.
@@ -645,8 +1004,18 @@ function isTransientError(message: string): boolean {
 /** Behavior definition for the Beeper Desktop integration. */
 export const behavior = {
   type: "@gklijs/beeper",
-  version: "2026.10.18.1",
+  version: "2026.12.17.1",
   globalArguments: BeeperGlobalArgsSchema,
+  upgrades: [
+    {
+      toVersion: "2026.12.17.1",
+      description:
+        "No globalArguments changes; enables chat/message v1 methods, persistent outbox, forward pagination, and non-colliding resource names.",
+      upgradeAttributes: (
+        old: Record<string, unknown>,
+      ): Record<string, unknown> => old,
+    },
+  ],
   resources: {
     "health": {
       description: "Account connectivity snapshot from the Beeper Desktop API",
@@ -655,10 +1024,18 @@ export const behavior = {
       garbageCollection: 20,
     },
     "chats": {
-      description: "Most recent chats across all Beeper accounts",
+      description:
+        "Paginated chat list or search results across Beeper accounts",
       schema: ChatsSchema,
       lifetime: "7d",
       garbageCollection: 10,
+    },
+    "chat": {
+      description:
+        "Detailed metadata and participants for a single Beeper chat",
+      schema: ChatDetailSchema,
+      lifetime: "7d",
+      garbageCollection: 20,
     },
     "messages": {
       description: "Recent messages read from one Beeper chat",
@@ -671,6 +1048,25 @@ export const behavior = {
       schema: SentMessageSchema,
       lifetime: "90d",
       garbageCollection: 50,
+    },
+    "messageUpdate": {
+      description: "Record of an edited or deleted Beeper message",
+      schema: MessageUpdateSchema,
+      lifetime: "30d",
+      garbageCollection: 50,
+    },
+    "reaction": {
+      description: "Record of a reaction added to a Beeper message",
+      schema: ReactionSchema,
+      lifetime: "30d",
+      garbageCollection: 50,
+    },
+    "chatAction": {
+      description:
+        "Record of a chat triage action (archive, unarchive, reminder)",
+      schema: ChatActionSchema,
+      lifetime: "30d",
+      garbageCollection: 30,
     },
     "token": {
       description: "Access-token introspection result",
@@ -691,10 +1087,11 @@ export const behavior = {
       garbageCollection: 20,
     },
     "outbox": {
-      description: "Retry queue for messages that failed with transient errors",
+      description:
+        "Persistent retry queue for messages deferred or failed with transient errors",
       schema: QueueSchema,
       lifetime: "30d",
-      garbageCollection: 5,
+      garbageCollection: 10,
     },
   },
   checks: {
@@ -727,16 +1124,7 @@ export const behavior = {
       arguments: z.object({}),
       execute: async (
         _args: Record<string, never>,
-        context: {
-          globalArgs: BeeperGlobalArgs;
-          logger: { info(msg: string, ...args: unknown[]): void };
-          writeResource: (
-            specName: string,
-            name: string,
-            data: Record<string, unknown>,
-          ) => Promise<{ name: string }>;
-          signal?: AbortSignal;
-        },
+        context: BeeperMethodContext,
       ): Promise<{ dataHandles: Array<{ name: string }> }> => {
         context.logger.info("Probing Beeper Desktop API at {baseUrl}", {
           baseUrl: context.globalArgs.baseUrl,
@@ -766,7 +1154,7 @@ export const behavior = {
           accounts.filter((account) => account.status === "connected").length;
         const degraded = connectedCount < accounts.length;
         const checkedAt = new Date().toISOString();
-        const handle = await context.writeResource("health", "latest", {
+        const handle = await context.writeResource("health", "health", {
           ok: true,
           baseUrl: context.globalArgs.baseUrl,
           latencyMs,
@@ -789,33 +1177,13 @@ export const behavior = {
       arguments: ListChatsArgsSchema,
       execute: async (
         args: z.infer<typeof ListChatsArgsSchema>,
-        context: {
-          globalArgs: BeeperGlobalArgs;
-          logger: { info(msg: string, ...args: unknown[]): void };
-          writeResource: (
-            specName: string,
-            name: string,
-            data: Record<string, unknown>,
-          ) => Promise<{ name: string }>;
-          signal?: AbortSignal;
-        },
+        context: BeeperMethodContext,
       ): Promise<{ dataHandles: Array<{ name: string }> }> => {
         context.logger.info(
           "Listing Beeper chats (limit {limit}, cap {maxChats})",
           { limit: args.limit, maxChats: args.maxChats },
         );
-        const chats: Array<{
-          id: string;
-          localChatID?: string;
-          accountID: string;
-          network: string;
-          title?: string;
-          type?: string;
-          unreadCount: number;
-          isMuted: boolean;
-          isArchived: boolean;
-          lastActivity?: string;
-        }> = [];
+        const chats: z.infer<typeof ChatSchema>[] = [];
         let cursor = args.cursor;
         let direction = args.direction;
         let truncated = false;
@@ -844,29 +1212,20 @@ export const behavior = {
           oldestCursor = envelope.oldestCursor ?? oldestCursor;
           newestCursor = envelope.newestCursor ?? newestCursor;
           for (const chat of envelope.items) {
-            chats.push({
-              id: readString(chat, "id") ?? "",
-              localChatID: readString(chat, "localChatID"),
-              accountID: readString(chat, "accountID") ?? "",
-              network: readString(chat, "network") ?? "unknown",
-              title: readString(chat, "title"),
-              type: readString(chat, "type"),
-              unreadCount: readInt(chat, "unreadCount") ?? 0,
-              isMuted: readBoolean(chat, "isMuted"),
-              isArchived: readBoolean(chat, "isArchived"),
-              lastActivity: readString(chat, "lastActivity"),
-            });
+            chats.push(parseChat(chat));
           }
-          cursor = envelope.oldestCursor;
-          direction = "before";
+          const next = nextPageCursor(envelope, direction, cursor);
+          cursor = next.cursor;
+          direction = next.direction;
           if (!envelope.hasMore || !cursor || chats.length >= args.maxChats) {
-            truncated = envelope.hasMore && chats.length >= args.maxChats;
+            truncated = (envelope.hasMore && chats.length >= args.maxChats) ||
+              chats.length > args.maxChats;
             break;
           }
         }
 
         const written = chats.slice(0, args.maxChats);
-        const handle = await context.writeResource("chats", "latest", {
+        const handle = await context.writeResource("chats", "chats", {
           chats: written,
           count: written.length,
           truncated,
@@ -880,22 +1239,146 @@ export const behavior = {
         return { dataHandles: [handle] };
       },
     },
+    searchChats: {
+      description:
+        "Search chats by title, network, participants, inbox bucket, or unread state",
+      kind: "list",
+      arguments: SearchChatsArgsSchema,
+      execute: async (
+        args: z.infer<typeof SearchChatsArgsSchema>,
+        context: BeeperMethodContext,
+      ): Promise<{ dataHandles: Array<{ name: string }> }> => {
+        context.logger.info(
+          "Searching Beeper chats (query {query}, cap {maxChats})",
+          { query: args.query ?? "*", maxChats: args.maxChats },
+        );
+        const chats: z.infer<typeof ChatSchema>[] = [];
+        let cursor = args.cursor;
+        let direction = args.direction;
+        let truncated = false;
+        let oldestCursor: string | undefined;
+        let newestCursor: string | undefined;
+
+        for (;;) {
+          const query = new URLSearchParams();
+          query.set("limit", String(args.limit));
+          if (args.query) query.set("query", args.query);
+          if (args.inbox) query.set("inbox", args.inbox);
+          if (args.type) query.set("type", args.type);
+          if (args.scope) query.set("scope", args.scope);
+          if (args.includeMuted !== undefined) {
+            query.set("includeMuted", String(args.includeMuted));
+          }
+          if (args.unreadOnly !== undefined) {
+            query.set("unreadOnly", String(args.unreadOnly));
+          }
+          if (args.labelID) query.set("labelID", args.labelID);
+          if (args.lastActivityAfter) {
+            query.set("lastActivityAfter", args.lastActivityAfter);
+          }
+          if (args.lastActivityBefore) {
+            query.set("lastActivityBefore", args.lastActivityBefore);
+          }
+          for (const accountID of args.accountIDs ?? []) {
+            query.append("accountIDs", accountID);
+          }
+          if (cursor) {
+            query.set("cursor", cursor);
+            query.set("direction", direction ?? "before");
+          }
+          const envelope = asListEnvelope(
+            await beeperRequest(
+              context.globalArgs,
+              `/v1/chats/search?${query.toString()}`,
+              { method: "GET", retryOnThrottle: true },
+              context.signal,
+            ),
+            "/v1/chats/search",
+          );
+          oldestCursor = envelope.oldestCursor ?? oldestCursor;
+          newestCursor = envelope.newestCursor ?? newestCursor;
+          for (const chat of envelope.items) {
+            chats.push(parseChat(chat));
+          }
+          const next = nextPageCursor(envelope, direction, cursor);
+          cursor = next.cursor;
+          direction = next.direction;
+          if (!envelope.hasMore || !cursor || chats.length >= args.maxChats) {
+            truncated = (envelope.hasMore && chats.length >= args.maxChats) ||
+              chats.length > args.maxChats;
+            break;
+          }
+        }
+
+        const written = chats.slice(0, args.maxChats);
+        const handle = await context.writeResource("chats", "chats-search", {
+          chats: written,
+          count: written.length,
+          truncated,
+          oldestCursor,
+          newestCursor,
+          fetchedAt: new Date().toISOString(),
+        });
+        context.logger.info("Found {count} matching Beeper chat(s)", {
+          count: written.length,
+        });
+        return { dataHandles: [handle] };
+      },
+    },
+    getChat: {
+      description:
+        "Retrieve full metadata, reminder state, and participants for a single chat",
+      kind: "read",
+      arguments: GetChatArgsSchema,
+      execute: async (
+        args: z.infer<typeof GetChatArgsSchema>,
+        context: BeeperMethodContext,
+      ): Promise<{ dataHandles: Array<{ name: string }> }> => {
+        const chatID = resolveChatID(
+          args.chatID,
+          context.globalArgs.defaultChatID,
+        );
+        context.logger.info("Fetching details for Beeper chat {chatID}", {
+          chatID,
+        });
+        const query = new URLSearchParams();
+        if (args.maxParticipantCount !== undefined) {
+          query.set("maxParticipantCount", String(args.maxParticipantCount));
+        }
+        const suffix = query.size > 0 ? `?${query.toString()}` : "";
+        const payload = asRecord(
+          await beeperRequest(
+            context.globalArgs,
+            `/v1/chats/${encodeURIComponent(chatID)}${suffix}`,
+            { method: "GET", retryOnThrottle: true },
+            context.signal,
+          ),
+        );
+        if (!payload) {
+          throw new Error(
+            `Beeper returned an unexpected body for /v1/chats/${chatID}.`,
+          );
+        }
+        const detail = parseChatDetail(payload, new Date().toISOString());
+        const handle = await context.writeResource(
+          "chat",
+          `chat-detail-${safeSlug(chatID)}`,
+          detail,
+        );
+        context.logger.info(
+          "Fetched Beeper chat {chatID} ({participantTotal} participant(s))",
+          { chatID, participantTotal: detail.participantTotal },
+        );
+        return { dataHandles: [handle] };
+      },
+    },
     listMessages: {
       description: "Read recent messages from a Beeper chat",
       kind: "list",
       arguments: ListMessagesArgsSchema,
       execute: async (
         args: z.infer<typeof ListMessagesArgsSchema>,
-        context: {
-          globalArgs: BeeperGlobalArgs;
-          logger: { info(msg: string, ...args: unknown[]): void };
-          writeResource: (
-            specName: string,
-            name: string,
-            data: Record<string, unknown>,
-          ) => Promise<{ name: string }>;
-          signal?: AbortSignal;
-        },
+        context: BeeperMethodContext,
       ): Promise<{ dataHandles: Array<{ name: string }> }> => {
         const chatID = resolveChatID(
           args.chatID,
@@ -905,18 +1388,7 @@ export const behavior = {
           "Reading up to {maxMessages} message(s) from Beeper chat {chatID}",
           { maxMessages: args.maxMessages, chatID },
         );
-        const messages: Array<{
-          id: string;
-          senderID: string;
-          senderName?: string;
-          timestamp: string;
-          text?: string;
-          type?: string;
-          isSender: boolean;
-          isDeleted: boolean;
-          isHidden: boolean;
-          linkedMessageID?: string;
-        }> = [];
+        const messages: Array<Record<string, unknown>> = [];
         let cursor = args.cursor;
         let direction = args.direction;
         let truncated = false;
@@ -942,29 +1414,18 @@ export const behavior = {
           oldestCursor = envelope.oldestCursor ?? oldestCursor;
           newestCursor = envelope.newestCursor ?? newestCursor;
           for (const message of envelope.items) {
-            const id = readString(message, "id");
-            if (!id) {
-              continue;
-            }
-            messages.push({
-              id,
-              senderID: readString(message, "senderID") ?? "",
-              senderName: readString(message, "senderName"),
-              timestamp: readString(message, "timestamp") ?? "",
-              text: readString(message, "text"),
-              type: readString(message, "type"),
-              isSender: readBoolean(message, "isSender"),
-              isDeleted: readBoolean(message, "isDeleted"),
-              isHidden: readBoolean(message, "isHidden"),
-              linkedMessageID: readString(message, "linkedMessageID"),
-            });
+            if (!readString(message, "id")) continue;
+            messages.push(parseMessage(message));
           }
-          cursor = envelope.oldestCursor;
-          direction = "before";
+          const next = nextPageCursor(envelope, direction, cursor);
+          cursor = next.cursor;
+          direction = next.direction;
           if (
             !envelope.hasMore || !cursor || messages.length >= args.maxMessages
           ) {
-            truncated = envelope.hasMore && messages.length >= args.maxMessages;
+            truncated =
+              (envelope.hasMore && messages.length >= args.maxMessages) ||
+              messages.length > args.maxMessages;
             break;
           }
         }
@@ -996,60 +1457,345 @@ export const behavior = {
       arguments: SendMessageArgsSchema,
       execute: async (
         args: z.infer<typeof SendMessageArgsSchema>,
-        context: {
-          globalArgs: BeeperGlobalArgs;
-          logger: { info(msg: string, ...args: unknown[]): void };
-          writeResource: (
-            specName: string,
-            name: string,
-            data: Record<string, unknown>,
-          ) => Promise<{ name: string }>;
-          signal?: AbortSignal;
-        },
+        context: BeeperMethodContext,
       ): Promise<{ dataHandles: Array<{ name: string }> }> => {
         const chatID = resolveChatID(
           args.chatID,
           context.globalArgs.defaultChatID,
         );
-        const body: Record<string, unknown> = { text: args.text };
-        if (args.replyToMessageID) {
-          body.replyToMessageID = args.replyToMessageID;
-        }
         context.logger.info("Sending a message to Beeper chat {chatID}", {
           chatID,
         });
+        const sent = await postText(
+          context.globalArgs,
+          chatID,
+          args.text,
+          args.replyToMessageID,
+          context.signal,
+        );
+        const handle = await context.writeResource(
+          "message",
+          `msg-${safeSlug(sent.pendingMessageID)}`,
+          sent,
+        );
+        context.logger.info("Sent message {pendingMessageID} to {chatID}", {
+          pendingMessageID: sent.pendingMessageID,
+          chatID,
+        });
+        return { dataHandles: [handle] };
+      },
+    },
+    editMessage: {
+      description: "Edit the text of an existing message in a Beeper chat",
+      kind: "action",
+      arguments: EditMessageArgsSchema,
+      execute: async (
+        args: z.infer<typeof EditMessageArgsSchema>,
+        context: BeeperMethodContext,
+      ): Promise<{ dataHandles: Array<{ name: string }> }> => {
+        const chatID = resolveChatID(
+          args.chatID,
+          context.globalArgs.defaultChatID,
+        );
+        context.logger.info(
+          "Editing message {messageID} in Beeper chat {chatID}",
+          { messageID: args.messageID, chatID },
+        );
         const payload = asRecord(
           await beeperRequest(
             context.globalArgs,
-            `/v1/chats/${encodeURIComponent(chatID)}/messages`,
+            `/v1/chats/${encodeURIComponent(chatID)}/messages/${
+              encodeURIComponent(args.messageID)
+            }`,
+            { method: "PUT", body: JSON.stringify({ text: args.text }) },
+            context.signal,
+          ),
+        );
+        const performedAt = new Date().toISOString();
+        const handle = await context.writeResource(
+          "messageUpdate",
+          `msg-update-${safeSlug(args.messageID)}`,
+          {
+            chatID: readString(payload ?? {}, "chatID") ?? chatID,
+            messageID: readString(payload ?? {}, "id") ?? args.messageID,
+            action: "edit",
+            text: readString(payload ?? {}, "text") ?? args.text,
+            editedTimestamp: readString(payload ?? {}, "editedTimestamp"),
+            performedAt,
+          },
+        );
+        context.logger.info("Edited message {messageID} in {chatID}", {
+          messageID: args.messageID,
+          chatID,
+        });
+        return { dataHandles: [handle] };
+      },
+    },
+    deleteMessage: {
+      description:
+        "Delete an existing message by final message ID (idempotent on 404)",
+      kind: "delete",
+      arguments: DeleteMessageArgsSchema,
+      execute: async (
+        args: z.infer<typeof DeleteMessageArgsSchema>,
+        context: BeeperMethodContext,
+      ): Promise<{ dataHandles: Array<{ name: string }> }> => {
+        const chatID = resolveChatID(
+          args.chatID,
+          context.globalArgs.defaultChatID,
+        );
+        context.logger.info(
+          "Deleting message {messageID} in Beeper chat {chatID}",
+          { messageID: args.messageID, chatID },
+        );
+        const query = new URLSearchParams();
+        if (args.forEveryone !== undefined) {
+          query.set("forEveryone", String(args.forEveryone));
+        }
+        const suffix = query.size > 0 ? `?${query.toString()}` : "";
+        const result = await beeperRequest(
+          context.globalArgs,
+          `/v1/chats/${encodeURIComponent(chatID)}/messages/${
+            encodeURIComponent(args.messageID)
+          }${suffix}`,
+          { method: "DELETE", allowNotFound: true },
+          context.signal,
+        );
+        const alreadyDeleted = result === NOT_FOUND;
+        const handle = await context.writeResource(
+          "messageUpdate",
+          `msg-update-${safeSlug(args.messageID)}`,
+          {
+            chatID,
+            messageID: args.messageID,
+            action: "delete",
+            forEveryone: args.forEveryone,
+            alreadyDeleted,
+            performedAt: new Date().toISOString(),
+          },
+        );
+        context.logger.info(
+          "Deleted message {messageID} in {chatID} (alreadyDeleted={alreadyDeleted})",
+          { messageID: args.messageID, chatID, alreadyDeleted },
+        );
+        return { dataHandles: [handle] };
+      },
+    },
+    addReaction: {
+      description: "Add an emoji or shortcode reaction to a Beeper message",
+      kind: "action",
+      arguments: AddReactionArgsSchema,
+      execute: async (
+        args: z.infer<typeof AddReactionArgsSchema>,
+        context: BeeperMethodContext,
+      ): Promise<{ dataHandles: Array<{ name: string }> }> => {
+        const chatID = resolveChatID(
+          args.chatID,
+          context.globalArgs.defaultChatID,
+        );
+        context.logger.info(
+          "Adding reaction {reactionKey} to message {messageID} in {chatID}",
+          { reactionKey: args.reactionKey, messageID: args.messageID, chatID },
+        );
+        const body: Record<string, unknown> = {
+          reactionKey: args.reactionKey,
+        };
+        if (args.transactionID) {
+          body.transactionID = args.transactionID;
+        }
+        const payload = asRecord(
+          await beeperRequest(
+            context.globalArgs,
+            `/v1/chats/${encodeURIComponent(chatID)}/messages/${
+              encodeURIComponent(args.messageID)
+            }/reactions`,
             { method: "POST", body: JSON.stringify(body) },
             context.signal,
           ),
         );
-        const pendingMessageID = payload
-          ? readString(payload, "pendingMessageID")
-          : undefined;
-        if (!pendingMessageID) {
-          throw new Error(
-            "Beeper did not return a pendingMessageID; the message may not have been accepted.",
-          );
-        }
-        const sentAt = new Date().toISOString();
         const handle = await context.writeResource(
-          "message",
-          `msg-${pendingMessageID.replace(/[^A-Za-z0-9._-]+/g, "_")}`,
+          "reaction",
+          `reaction-${safeSlug(args.messageID)}`,
           {
             chatID: readString(payload ?? {}, "chatID") ?? chatID,
-            pendingMessageID,
-            text: args.text,
-            replyToMessageID: args.replyToMessageID,
-            sentAt,
+            messageID: readString(payload ?? {}, "messageID") ?? args.messageID,
+            reactionKey: readString(payload ?? {}, "reactionKey") ??
+              args.reactionKey,
+            success: payload ? readBoolean(payload, "success") : true,
+            transactionID: readString(payload ?? {}, "transactionID") ??
+              args.transactionID,
+            reactedAt: new Date().toISOString(),
           },
         );
-        context.logger.info("Sent message {pendingMessageID} to {chatID}", {
-          pendingMessageID,
+        context.logger.info("Added reaction to message {messageID}", {
+          messageID: args.messageID,
+        });
+        return { dataHandles: [handle] };
+      },
+    },
+    markChatRead: {
+      description:
+        "Mark a Beeper chat as read, optionally through a specific message ID",
+      kind: "action",
+      arguments: MarkChatReadArgsSchema,
+      execute: async (
+        args: z.infer<typeof MarkChatReadArgsSchema>,
+        context: BeeperMethodContext,
+      ): Promise<{ dataHandles: Array<{ name: string }> }> => {
+        const chatID = resolveChatID(
+          args.chatID,
+          context.globalArgs.defaultChatID,
+        );
+        context.logger.info("Marking Beeper chat {chatID} as read", { chatID });
+        const body = args.messageID
+          ? JSON.stringify({ messageID: args.messageID })
+          : undefined;
+        const payload = asRecord(
+          await beeperRequest(
+            context.globalArgs,
+            `/v1/chats/${encodeURIComponent(chatID)}/read`,
+            { method: "POST", body },
+            context.signal,
+          ),
+        );
+        const detail = parseChatDetail(
+          payload ?? { id: chatID, unreadCount: 0 },
+          new Date().toISOString(),
+        );
+        const handle = await context.writeResource(
+          "chat",
+          `chat-detail-${safeSlug(chatID)}`,
+          detail,
+        );
+        context.logger.info(
+          "Marked Beeper chat {chatID} as read (unreadCount={unreadCount})",
+          { chatID, unreadCount: detail.unreadCount },
+        );
+        return { dataHandles: [handle] };
+      },
+    },
+    archiveChat: {
+      description: "Archive or unarchive a Beeper chat",
+      kind: "action",
+      arguments: ArchiveChatArgsSchema,
+      execute: async (
+        args: z.infer<typeof ArchiveChatArgsSchema>,
+        context: BeeperMethodContext,
+      ): Promise<{ dataHandles: Array<{ name: string }> }> => {
+        const chatID = resolveChatID(
+          args.chatID,
+          context.globalArgs.defaultChatID,
+        );
+        const action = args.archived ? "archive" : "unarchive";
+        context.logger.info("Running {action} on Beeper chat {chatID}", {
+          action,
           chatID,
         });
+        await beeperRequest(
+          context.globalArgs,
+          `/v1/chats/${encodeURIComponent(chatID)}/archive`,
+          { method: "POST", body: JSON.stringify({ archived: args.archived }) },
+          context.signal,
+        );
+        const handle = await context.writeResource(
+          "chatAction",
+          `chat-action-${action}-${safeSlug(chatID)}`,
+          {
+            chatID,
+            action,
+            performedAt: new Date().toISOString(),
+          },
+        );
+        context.logger.info("Completed {action} for Beeper chat {chatID}", {
+          action,
+          chatID,
+        });
+        return { dataHandles: [handle] };
+      },
+    },
+    setReminder: {
+      description: "Set a reminder timestamp on a Beeper chat",
+      kind: "action",
+      arguments: SetReminderArgsSchema,
+      execute: async (
+        args: z.infer<typeof SetReminderArgsSchema>,
+        context: BeeperMethodContext,
+      ): Promise<{ dataHandles: Array<{ name: string }> }> => {
+        const chatID = resolveChatID(
+          args.chatID,
+          context.globalArgs.defaultChatID,
+        );
+        context.logger.info(
+          "Setting reminder on Beeper chat {chatID} for {remindAt}",
+          { chatID, remindAt: args.remindAt },
+        );
+        const reminderBody: Record<string, unknown> = {
+          remindAt: args.remindAt,
+        };
+        if (args.dismissOnIncomingMessage !== undefined) {
+          reminderBody.dismissOnIncomingMessage = args.dismissOnIncomingMessage;
+        }
+        await beeperRequest(
+          context.globalArgs,
+          `/v1/chats/${encodeURIComponent(chatID)}/reminders`,
+          {
+            method: "POST",
+            body: JSON.stringify({ reminder: reminderBody }),
+          },
+          context.signal,
+        );
+        const handle = await context.writeResource(
+          "chatAction",
+          `chat-action-setReminder-${safeSlug(chatID)}`,
+          {
+            chatID,
+            action: "setReminder",
+            remindAt: args.remindAt,
+            dismissOnIncomingMessage: args.dismissOnIncomingMessage,
+            performedAt: new Date().toISOString(),
+          },
+        );
+        context.logger.info("Set reminder on Beeper chat {chatID}", { chatID });
+        return { dataHandles: [handle] };
+      },
+    },
+    clearReminder: {
+      description:
+        "Clear an active reminder on a Beeper chat (idempotent on 404)",
+      kind: "delete",
+      arguments: ClearReminderArgsSchema,
+      execute: async (
+        args: z.infer<typeof ClearReminderArgsSchema>,
+        context: BeeperMethodContext,
+      ): Promise<{ dataHandles: Array<{ name: string }> }> => {
+        const chatID = resolveChatID(
+          args.chatID,
+          context.globalArgs.defaultChatID,
+        );
+        context.logger.info("Clearing reminder on Beeper chat {chatID}", {
+          chatID,
+        });
+        const result = await beeperRequest(
+          context.globalArgs,
+          `/v1/chats/${encodeURIComponent(chatID)}/reminders`,
+          { method: "DELETE", allowNotFound: true },
+          context.signal,
+        );
+        const alreadyCleared = result === NOT_FOUND;
+        const handle = await context.writeResource(
+          "chatAction",
+          `chat-action-clearReminder-${safeSlug(chatID)}`,
+          {
+            chatID,
+            action: "clearReminder",
+            alreadyCleared,
+            performedAt: new Date().toISOString(),
+          },
+        );
+        context.logger.info(
+          "Cleared reminder on Beeper chat {chatID} (alreadyCleared={alreadyCleared})",
+          { chatID, alreadyCleared },
+        );
         return { dataHandles: [handle] };
       },
     },
@@ -1060,16 +1806,7 @@ export const behavior = {
       arguments: z.object({}),
       execute: async (
         _args: Record<string, never>,
-        context: {
-          globalArgs: BeeperGlobalArgs;
-          logger: { info(msg: string, ...args: unknown[]): void };
-          writeResource: (
-            specName: string,
-            name: string,
-            data: Record<string, unknown>,
-          ) => Promise<{ name: string }>;
-          signal?: AbortSignal;
-        },
+        context: BeeperMethodContext,
       ): Promise<{ dataHandles: Array<{ name: string }> }> => {
         context.logger.info("Introspecting the Beeper access token");
         const form = new URLSearchParams({
@@ -1095,7 +1832,7 @@ export const behavior = {
         const exp = readInt(payload, "exp");
         const iat = readInt(payload, "iat");
         const checkedAt = new Date().toISOString();
-        const handle = await context.writeResource("token", "latest", {
+        const handle = await context.writeResource("token", "token", {
           active: readBoolean(payload, "active"),
           tokenType: readString(payload, "token_type"),
           scope: readString(payload, "scope"),
@@ -1124,16 +1861,7 @@ export const behavior = {
       arguments: SearchMessagesArgsSchema,
       execute: async (
         args: z.infer<typeof SearchMessagesArgsSchema>,
-        context: {
-          globalArgs: BeeperGlobalArgs;
-          logger: { info(msg: string, ...args: unknown[]): void };
-          writeResource: (
-            specName: string,
-            name: string,
-            data: Record<string, unknown>,
-          ) => Promise<{ name: string }>;
-          signal?: AbortSignal;
-        },
+        context: BeeperMethodContext,
       ): Promise<{ dataHandles: Array<{ name: string }> }> => {
         context.logger.info(
           "Searching Beeper messages for {query} (cap {max})",
@@ -1156,6 +1884,7 @@ export const behavior = {
           for (const accountID of args.accountIDs ?? []) {
             query.append("accountIDs", accountID);
           }
+          if (args.chatType) query.set("chatType", args.chatType);
           if (args.sender) query.set("sender", args.sender);
           if (args.dateAfter) query.set("dateAfter", args.dateAfter);
           if (args.dateBefore) query.set("dateBefore", args.dateBefore);
@@ -1176,20 +1905,23 @@ export const behavior = {
           newestCursor = envelope.newestCursor ?? newestCursor;
           for (const message of envelope.items) {
             if (!readString(message, "id")) continue;
-            messages.push(parseMessage(message));
+            messages.push(parseMessage(message, true));
           }
-          cursor = envelope.oldestCursor;
-          direction = "before";
+          const next = nextPageCursor(envelope, direction, cursor);
+          cursor = next.cursor;
+          direction = next.direction;
           if (
             !envelope.hasMore || !cursor || messages.length >= args.maxMessages
           ) {
-            truncated = envelope.hasMore && messages.length >= args.maxMessages;
+            truncated =
+              (envelope.hasMore && messages.length >= args.maxMessages) ||
+              messages.length > args.maxMessages;
             break;
           }
         }
 
         const written = messages.slice(0, args.maxMessages);
-        const handle = await context.writeResource("search", "latest", {
+        const handle = await context.writeResource("search", "search", {
           query: args.query,
           messages: written,
           count: written.length,
@@ -1207,29 +1939,19 @@ export const behavior = {
     },
     broadcast: {
       description:
-        "Send the same text to multiple chats; transient failures are queued for flushQueue",
+        "Send the same text to multiple chats; transient failures append to the outbox for flushQueue",
       kind: "action",
       arguments: BroadcastArgsSchema,
       execute: async (
         args: z.infer<typeof BroadcastArgsSchema>,
-        context: {
-          globalArgs: BeeperGlobalArgs;
-          logger: { info(msg: string, ...args: unknown[]): void };
-          writeResource: (
-            specName: string,
-            name: string,
-            data: Record<string, unknown>,
-          ) => Promise<{ name: string }>;
-          signal?: AbortSignal;
-        },
+        context: BeeperMethodContext,
       ): Promise<{ dataHandles: Array<{ name: string }> }> => {
-        context.logger.info(
-          "Broadcasting to {count} chat(s)",
-          { count: args.chatIDs.length },
-        );
+        context.logger.info("Broadcasting to {count} chat(s)", {
+          count: args.chatIDs.length,
+        });
         const sent: Array<Record<string, unknown>> = [];
         const failed: Array<Record<string, unknown>> = [];
-        const queued: Array<Record<string, unknown>> = [];
+        const queued: z.infer<typeof QueuedMessageSchema>[] = [];
         for (const chatID of args.chatIDs) {
           try {
             sent.push(
@@ -1256,7 +1978,7 @@ export const behavior = {
           }
         }
         const sentAt = new Date().toISOString();
-        const handle = await context.writeResource("broadcast", "latest", {
+        const handle = await context.writeResource("broadcast", "broadcast", {
           text: args.text,
           sent,
           failed,
@@ -1266,9 +1988,10 @@ export const behavior = {
         });
         const handles = [handle];
         if (queued.length > 0) {
+          const existing = await readPendingOutbox(context);
           handles.push(
-            await context.writeResource("outbox", "latest", {
-              pending: queued,
+            await context.writeResource("outbox", "outbox", {
+              pending: [...existing, ...queued],
               fetchedAt: sentAt,
             }),
           );
@@ -1282,73 +2005,65 @@ export const behavior = {
     },
     queueMessage: {
       description:
-        "Queue a message in the outbox for later delivery via flushQueue",
+        "Append a message to the persistent outbox for later delivery via flushQueue",
       kind: "action",
       arguments: QueueMessageArgsSchema,
       execute: async (
         args: z.infer<typeof QueueMessageArgsSchema>,
-        context: {
-          globalArgs: BeeperGlobalArgs;
-          logger: { info(msg: string, ...args: unknown[]): void };
-          writeResource: (
-            specName: string,
-            name: string,
-            data: Record<string, unknown>,
-          ) => Promise<{ name: string }>;
-          signal?: AbortSignal;
-        },
+        context: BeeperMethodContext,
       ): Promise<{ dataHandles: Array<{ name: string }> }> => {
         const chatID = resolveChatID(
           args.chatID,
           context.globalArgs.defaultChatID,
         );
+        const existing = await readPendingOutbox(context);
         const entry = {
           chatID,
           text: args.text,
           replyToMessageID: args.replyToMessageID,
           queuedAt: new Date().toISOString(),
         };
-        context.logger.info("Queueing a message for chat {chatID}", {
-          chatID,
-        });
-        const handle = await context.writeResource("outbox", "latest", {
-          pending: [entry],
+        const pending = [...existing, entry];
+        context.logger.info(
+          "Queueing a message for chat {chatID} (outbox size {size})",
+          { chatID, size: pending.length },
+        );
+        const handle = await context.writeResource("outbox", "outbox", {
+          pending,
           fetchedAt: entry.queuedAt,
         });
+        context.logger.info("Queued message for chat {chatID}", { chatID });
         return { dataHandles: [handle] };
       },
     },
     flushQueue: {
       description:
-        "Attempt delivery of queued outbox messages (pass pending from the outbox resource)",
+        "Attempt delivery of queued outbox messages (reads stored outbox when pending is omitted)",
       kind: "action",
-      arguments: FlushQueueArgsSchema.extend({
-        pending: z.array(QueuedMessageSchema).min(1).describe(
-          "Queued entries from the outbox resource.",
-        ),
-      }),
+      arguments: FlushQueueArgsSchema,
       execute: async (
-        args: z.infer<typeof FlushQueueArgsSchema> & {
-          pending: z.infer<typeof QueuedMessageSchema>[];
-        },
-        context: {
-          globalArgs: BeeperGlobalArgs;
-          logger: { info(msg: string, ...args: unknown[]): void };
-          writeResource: (
-            specName: string,
-            name: string,
-            data: Record<string, unknown>,
-          ) => Promise<{ name: string }>;
-          signal?: AbortSignal;
-        },
+        args: z.infer<typeof FlushQueueArgsSchema>,
+        context: BeeperMethodContext,
       ): Promise<{ dataHandles: Array<{ name: string }> }> => {
-        const batch = args.pending.slice(0, args.maxFlush);
+        const source = args.pending ?? await readPendingOutbox(context);
+        if (source.length === 0) {
+          const fetchedAt = new Date().toISOString();
+          context.logger.info("Outbox is empty; nothing to flush");
+          const handle = await context.writeResource("outbox", "outbox", {
+            pending: [],
+            flushed: [],
+            failed: [],
+            fetchedAt,
+          });
+          return { dataHandles: [handle] };
+        }
+        const batch = source.slice(0, args.maxFlush);
         context.logger.info("Flushing {count} queued message(s)", {
           count: batch.length,
         });
         const flushed: Array<Record<string, unknown>> = [];
         const failed: Array<Record<string, unknown>> = [];
-        const remaining: Array<Record<string, unknown>> = args.pending.slice(
+        const remaining: Array<Record<string, unknown>> = source.slice(
           args.maxFlush,
         );
         for (const entry of batch) {
@@ -1369,7 +2084,7 @@ export const behavior = {
           }
         }
         const fetchedAt = new Date().toISOString();
-        const handle = await context.writeResource("outbox", "latest", {
+        const handle = await context.writeResource("outbox", "outbox", {
           pending: remaining,
           flushed,
           failed,

@@ -1,8 +1,8 @@
 manifestVersion: 1
 name: "@gklijs/beeper"
-version: "2026.10.18.1"
+version: "2026.12.17.1"
 license: MIT
-description: "Integrate the Beeper Desktop local API with swamp: probe account health, list chats and messages, send messages from workflows, and introspect the access token."
+description: "Integrate the Beeper Desktop local API with swamp: probe account health, list and search chats, inspect chat details, read/search/send/edit/delete messages, react, triage chats, broadcast with a persistent retry outbox, and introspect tokens."
 
 repository: https://github.com/gklijs/beeper-swamp
 

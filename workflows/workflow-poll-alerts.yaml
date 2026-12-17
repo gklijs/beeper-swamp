@@ -64,14 +64,13 @@ jobs:
         weight: 0
         allowFailure: false
       - name: flush-retries
-        description: Deliver queued messages from earlier transient failures.
+        description: Deliver queued messages from earlier transient failures in the stored outbox.
         task:
           type: model_method
           modelIdOrName: "${{ inputs.beeperModel }}"
           methodName: flushQueue
           inputs:
             maxFlush: 25
-            pending: []
         dependsOn:
           - step: forward
             condition: { type: succeeded }

@@ -446,4 +446,507 @@ Deno.test("listChats retries once when the API is throttled", async () => {
   });
   assertEquals(calls.length, 2);
   assertEquals((resource.data as Record<string, unknown>).count, 0);
+  assertEquals(resource.name, "chats");
+});
+
+Deno.test("broadcast and outbox write distinct non-colliding instance names", async () => {
+  const { result: resources } = await withMockedFetch(
+    () => new Response("slow down", { status: 429 }),
+    async () => {
+      const { context, getWrittenResources } = createModelTestContext({
+        globalArgs: { baseUrl: "http://127.0.0.1:23373", accessToken: "t" },
+        storedResources: {
+          outbox: {
+            pending: [
+              {
+                chatID: "chat-prev",
+                text: "earlier",
+                queuedAt: "2026-01-01T00:00:00.000Z",
+              },
+            ],
+            fetchedAt: "2026-01-01T00:00:00.000Z",
+          },
+        },
+      });
+      await behavior.methods.broadcast.execute(
+        { chatIDs: ["chat-new"], text: "alert", queueOnFailure: true },
+        context as unknown as ExecuteContext<"broadcast">,
+      );
+      return getWrittenResources();
+    },
+  );
+  assertEquals(resources.length, 2);
+  assertEquals(resources[0].name, "broadcast");
+  assertEquals(resources[1].name, "outbox");
+  const pending = (resources[1].data as Record<string, unknown>)
+    .pending as Array<
+      Record<string, unknown>
+    >;
+  assertEquals(pending.length, 2);
+  assertEquals(pending[0].chatID, "chat-prev");
+  assertEquals(pending[1].chatID, "chat-new");
+});
+
+Deno.test("queueMessage appends to existing stored outbox entries", async () => {
+  const { context, getWrittenResources } = createModelTestContext({
+    globalArgs: {
+      baseUrl: "http://127.0.0.1:23373",
+      accessToken: "t",
+      defaultChatID: "!room:example.com",
+    },
+    storedResources: {
+      outbox: {
+        pending: [
+          {
+            chatID: "!first:example.com",
+            text: "first",
+            queuedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+        fetchedAt: "2026-01-01T00:00:00.000Z",
+      },
+    },
+  });
+  await behavior.methods.queueMessage.execute(
+    { text: "second" },
+    context as unknown as ExecuteContext<"queueMessage">,
+  );
+  const resource = getWrittenResources()[0];
+  assertEquals(resource.name, "outbox");
+  const pending = (resource.data as Record<string, unknown>).pending as Array<
+    Record<string, unknown>
+  >;
+  assertEquals(pending.length, 2);
+  assertEquals(pending[0].text, "first");
+  assertEquals(pending[1].text, "second");
+});
+
+Deno.test("flushQueue reads stored outbox automatically and handles empty outbox", async () => {
+  const { result: resource, calls } = await withMockedFetch(
+    () =>
+      Response.json({ chatID: "!room:example.com", pendingMessageID: "p-9" }),
+    async () => {
+      const { context, getWrittenResources } = createModelTestContext({
+        globalArgs: { baseUrl: "http://127.0.0.1:23373", accessToken: "t" },
+        storedResources: {
+          outbox: {
+            pending: [
+              {
+                chatID: "!room:example.com",
+                text: "stored-alert",
+                queuedAt: "2026-01-01T00:00:00.000Z",
+              },
+            ],
+            fetchedAt: "2026-01-01T00:00:00.000Z",
+          },
+        },
+      });
+      await behavior.methods.flushQueue.execute(
+        { maxFlush: 25 },
+        context as unknown as ExecuteContext<"flushQueue">,
+      );
+      return getWrittenResources()[0];
+    },
+  );
+  assertEquals(calls.length, 1);
+  const data = resource.data as Record<string, unknown>;
+  assertEquals((data.flushed as unknown[]).length, 1);
+  assertEquals((data.pending as unknown[]).length, 0);
+
+  const emptyCtx = createModelTestContext({
+    globalArgs: { baseUrl: "http://127.0.0.1:23373", accessToken: "t" },
+  });
+  await behavior.methods.flushQueue.execute(
+    { maxFlush: 25 },
+    emptyCtx.context as unknown as ExecuteContext<"flushQueue">,
+  );
+  const emptyData = emptyCtx.getWrittenResources()[0].data as Record<
+    string,
+    unknown
+  >;
+  assertEquals((emptyData.pending as unknown[]).length, 0);
+  assertEquals((emptyData.flushed as unknown[]).length, 0);
+});
+
+Deno.test("listMessages preserves forward direction=after across pages", async () => {
+  const { result: resource, calls } = await withMockedFetch([
+    Response.json({
+      hasMore: true,
+      items: [
+        {
+          id: "m1",
+          senderID: "@a:example.com",
+          timestamp: "2026-05-05T20:00:00.000Z",
+          text: "first",
+          isSender: false,
+          isDeleted: false,
+        },
+      ],
+      oldestCursor: "old-1",
+      newestCursor: "new-1",
+    }),
+    Response.json({
+      hasMore: false,
+      items: [
+        {
+          id: "m2",
+          senderID: "@a:example.com",
+          timestamp: "2026-05-05T20:01:00.000Z",
+          text: "second",
+          isSender: false,
+          isDeleted: false,
+        },
+      ],
+      oldestCursor: "old-2",
+      newestCursor: "new-2",
+    }),
+  ], async () => {
+    const { context, getWrittenResources } = createModelTestContext({
+      globalArgs: {
+        baseUrl: "http://127.0.0.1:23373",
+        accessToken: "t",
+        defaultChatID: "!room:example.com",
+      },
+    });
+    await behavior.methods.listMessages.execute(
+      { maxMessages: 50, cursor: "start-cursor", direction: "after" },
+      context as unknown as ExecuteContext<"listMessages">,
+    );
+    return getWrittenResources()[0];
+  });
+  assertEquals(calls.length, 2);
+  const secondUrl = new URL(calls[1].url);
+  assertEquals(secondUrl.searchParams.get("cursor"), "new-1");
+  assertEquals(secondUrl.searchParams.get("direction"), "after");
+  assertEquals((resource.data as Record<string, unknown>).count, 2);
+});
+
+Deno.test("searchChats sends filters to /v1/chats/search and uses chats-search name", async () => {
+  const { result: resource, calls } = await withMockedFetch(
+    (req) => {
+      const url = new URL(req.url);
+      assertEquals(url.pathname, "/v1/chats/search");
+      assertEquals(url.searchParams.get("query"), "ops");
+      assertEquals(url.searchParams.get("inbox"), "primary");
+      assertEquals(url.searchParams.get("unreadOnly"), "true");
+      assertEquals(url.searchParams.get("includeMuted"), "false");
+      return Response.json({
+        hasMore: false,
+        items: [
+          {
+            id: "!ops:example.com",
+            accountID: "matrix",
+            network: "Beeper",
+            title: "Ops Alerts",
+            type: "group",
+            unreadCount: 2,
+            isMuted: false,
+            isArchived: false,
+          },
+        ],
+      });
+    },
+    async () => {
+      const { context, getWrittenResources } = createModelTestContext({
+        globalArgs: { baseUrl: "http://127.0.0.1:23373", accessToken: "t" },
+      });
+      await behavior.methods.searchChats.execute(
+        {
+          query: "ops",
+          inbox: "primary",
+          unreadOnly: true,
+          includeMuted: false,
+          limit: 50,
+          maxChats: 200,
+        },
+        context as unknown as ExecuteContext<"searchChats">,
+      );
+      return getWrittenResources()[0];
+    },
+  );
+  assertEquals(calls.length, 1);
+  assertEquals(resource.specName, "chats");
+  assertEquals(resource.name, "chats-search");
+  assertEquals((resource.data as Record<string, unknown>).count, 1);
+});
+
+Deno.test("getChat retrieves participants and reminder metadata", async () => {
+  const { result: resource, calls } = await withMockedFetch(
+    (req) => {
+      const url = new URL(req.url);
+      assertEquals(url.pathname, "/v1/chats/!ops%3Aexample.com");
+      assertEquals(url.searchParams.get("maxParticipantCount"), "20");
+      return Response.json({
+        id: "!ops:example.com",
+        accountID: "matrix",
+        network: "WhatsApp",
+        title: "Ops",
+        type: "group",
+        unreadCount: 1,
+        isMuted: false,
+        isArchived: false,
+        isPinned: true,
+        unreadMentionsCount: 1,
+        reminder: {
+          remindAt: "2026-12-18T09:00:00.000Z",
+          dismissOnIncomingMessage: true,
+        },
+        participants: {
+          total: 2,
+          items: [
+            {
+              id: "@alice:example.com",
+              fullName: "Alice",
+              isSelf: false,
+              isAdmin: true,
+              cannotMessage: false,
+            },
+          ],
+        },
+      });
+    },
+    async () => {
+      const { context, getWrittenResources } = createModelTestContext({
+        globalArgs: { baseUrl: "http://127.0.0.1:23373", accessToken: "t" },
+      });
+      await behavior.methods.getChat.execute(
+        { chatID: "!ops:example.com", maxParticipantCount: 20 },
+        context as unknown as ExecuteContext<"getChat">,
+      );
+      return getWrittenResources()[0];
+    },
+  );
+  assertEquals(calls.length, 1);
+  assertEquals(resource.specName, "chat");
+  assertEquals(resource.name, "chat-detail-ops_example.com");
+  const data = resource.data as Record<string, unknown>;
+  assertEquals(data.isPinned, true);
+  assertEquals(data.participantTotal, 2);
+  assertEquals(
+    (data.reminder as Record<string, unknown>).remindAt,
+    "2026-12-18T09:00:00.000Z",
+  );
+});
+
+Deno.test("editMessage and deleteMessage handle update and idempotent 404 delete", async () => {
+  const { result: edited, calls: editCalls } = await withMockedFetch(
+    (req) => {
+      assertEquals(req.method, "PUT");
+      assertEquals(
+        new URL(req.url).pathname,
+        "/v1/chats/!room%3Aexample.com/messages/m-1",
+      );
+      return Response.json({
+        id: "m-1",
+        chatID: "!room:example.com",
+        text: "updated",
+        editedTimestamp: "2026-12-17T10:00:00.000Z",
+      });
+    },
+    async () => {
+      const { context, getWrittenResources } = createModelTestContext({
+        globalArgs: {
+          baseUrl: "http://127.0.0.1:23373",
+          accessToken: "t",
+          defaultChatID: "!room:example.com",
+        },
+      });
+      await behavior.methods.editMessage.execute(
+        { messageID: "m-1", text: "updated" },
+        context as unknown as ExecuteContext<"editMessage">,
+      );
+      return getWrittenResources()[0];
+    },
+  );
+  assertEquals(editCalls[0].body, JSON.stringify({ text: "updated" }));
+  assertEquals(edited.specName, "messageUpdate");
+  assertEquals((edited.data as Record<string, unknown>).action, "edit");
+
+  const { result: deleted, calls: delCalls } = await withMockedFetch(
+    (req) => {
+      assertEquals(req.method, "DELETE");
+      assertEquals(new URL(req.url).searchParams.get("forEveryone"), "true");
+      return new Response("not found", { status: 404 });
+    },
+    async () => {
+      const { context, getWrittenResources } = createModelTestContext({
+        globalArgs: {
+          baseUrl: "http://127.0.0.1:23373",
+          accessToken: "t",
+          defaultChatID: "!room:example.com",
+        },
+      });
+      await behavior.methods.deleteMessage.execute(
+        { messageID: "m-1", forEveryone: true },
+        context as unknown as ExecuteContext<"deleteMessage">,
+      );
+      return getWrittenResources()[0];
+    },
+  );
+  assertEquals(delCalls.length, 1);
+  assertEquals((deleted.data as Record<string, unknown>).alreadyDeleted, true);
+});
+
+Deno.test("addReaction, markChatRead, archiveChat, and reminders call expected endpoints", async () => {
+  const { result: reaction } = await withMockedFetch(
+    (req) => {
+      assertEquals(req.method, "POST");
+      assertEquals(
+        new URL(req.url).pathname,
+        "/v1/chats/!room%3Aexample.com/messages/m-2/reactions",
+      );
+      return Response.json({
+        chatID: "!room:example.com",
+        messageID: "m-2",
+        reactionKey: "✅",
+        success: true,
+        transactionID: "txn-1",
+      });
+    },
+    async () => {
+      const { context, getWrittenResources } = createModelTestContext({
+        globalArgs: {
+          baseUrl: "http://127.0.0.1:23373",
+          accessToken: "t",
+          defaultChatID: "!room:example.com",
+        },
+      });
+      await behavior.methods.addReaction.execute(
+        { messageID: "m-2", reactionKey: "✅", transactionID: "txn-1" },
+        context as unknown as ExecuteContext<"addReaction">,
+      );
+      return getWrittenResources()[0];
+    },
+  );
+  assertEquals(reaction.specName, "reaction");
+  assertEquals((reaction.data as Record<string, unknown>).success, true);
+
+  const { result: readRes } = await withMockedFetch(
+    (req) => {
+      assertEquals(
+        new URL(req.url).pathname,
+        "/v1/chats/!room%3Aexample.com/read",
+      );
+      return Response.json({
+        id: "!room:example.com",
+        accountID: "matrix",
+        network: "Beeper",
+        unreadCount: 0,
+      });
+    },
+    async () => {
+      const { context, getWrittenResources } = createModelTestContext({
+        globalArgs: {
+          baseUrl: "http://127.0.0.1:23373",
+          accessToken: "t",
+          defaultChatID: "!room:example.com",
+        },
+      });
+      await behavior.methods.markChatRead.execute(
+        { messageID: "m-2" },
+        context as unknown as ExecuteContext<"markChatRead">,
+      );
+      return getWrittenResources()[0];
+    },
+  );
+  assertEquals((readRes.data as Record<string, unknown>).unreadCount, 0);
+
+  const { result: archived, calls: archiveCalls } = await withMockedFetch(
+    (req) => {
+      assertEquals(
+        new URL(req.url).pathname,
+        "/v1/chats/!room%3Aexample.com/archive",
+      );
+      return new Response(null, { status: 204 });
+    },
+    async () => {
+      const { context, getWrittenResources } = createModelTestContext({
+        globalArgs: {
+          baseUrl: "http://127.0.0.1:23373",
+          accessToken: "t",
+          defaultChatID: "!room:example.com",
+        },
+      });
+      await behavior.methods.archiveChat.execute(
+        { archived: true },
+        context as unknown as ExecuteContext<"archiveChat">,
+      );
+      return getWrittenResources()[0];
+    },
+  );
+  assertEquals(archiveCalls[0].body, JSON.stringify({ archived: true }));
+  assertEquals((archived.data as Record<string, unknown>).action, "archive");
+
+  const { result: remSet, calls: remSetCalls } = await withMockedFetch(
+    (req) => {
+      assertEquals(
+        new URL(req.url).pathname,
+        "/v1/chats/!room%3Aexample.com/reminders",
+      );
+      return new Response(null, { status: 204 });
+    },
+    async () => {
+      const { context, getWrittenResources } = createModelTestContext({
+        globalArgs: {
+          baseUrl: "http://127.0.0.1:23373",
+          accessToken: "t",
+          defaultChatID: "!room:example.com",
+        },
+      });
+      await behavior.methods.setReminder.execute(
+        {
+          remindAt: "2026-12-18T09:00:00.000Z",
+          dismissOnIncomingMessage: true,
+        },
+        context as unknown as ExecuteContext<"setReminder">,
+      );
+      return getWrittenResources()[0];
+    },
+  );
+  assertEquals(
+    remSetCalls[0].body,
+    JSON.stringify({
+      reminder: {
+        remindAt: "2026-12-18T09:00:00.000Z",
+        dismissOnIncomingMessage: true,
+      },
+    }),
+  );
+  assertEquals((remSet.data as Record<string, unknown>).action, "setReminder");
+
+  const { result: remCleared } = await withMockedFetch(
+    (req) => {
+      assertEquals(req.method, "DELETE");
+      return new Response("missing", { status: 404 });
+    },
+    async () => {
+      const { context, getWrittenResources } = createModelTestContext({
+        globalArgs: {
+          baseUrl: "http://127.0.0.1:23373",
+          accessToken: "t",
+          defaultChatID: "!room:example.com",
+        },
+      });
+      await behavior.methods.clearReminder.execute(
+        {},
+        context as unknown as ExecuteContext<"clearReminder">,
+      );
+      return getWrittenResources()[0];
+    },
+  );
+  assertEquals(
+    (remCleared.data as Record<string, unknown>).alreadyCleared,
+    true,
+  );
+});
+
+Deno.test("upgrades preserves globalArguments unchanged across 2026.12.17.1", () => {
+  const original = {
+    baseUrl: "http://127.0.0.1:23373",
+    accessToken: "secret",
+    defaultChatID: "!room:example.com",
+  };
+  assertEquals(behavior.upgrades.length, 1);
+  assertEquals(behavior.upgrades[0].toVersion, behavior.version);
+  assertEquals(behavior.upgrades[0].upgradeAttributes(original), original);
 });

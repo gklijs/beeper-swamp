@@ -4,11 +4,8 @@ Integrate the [Beeper Desktop](https://www.beeper.com/) local API with swamp.
 Beeper Desktop is a unified chat client that bridges WhatsApp, Signal, Telegram,
 Discord, Slack, Instagram, Messenger, iMessage, and more. Its local HTTP API
 (default `http://127.0.0.1:23373`) exposes those networks over a single token,
-so swamp can read and send messages across networks that have no public API of
-their own.
-
-Use this extension to deliver workflow alerts into any chat you already read, or
-to pull cross-network message history into a swamp repository.
+so swamp workflows can monitor, search, triage, react, and deliver alerts across
+networks that have no public API of their own.
 
 ## Installation
 
@@ -33,10 +30,10 @@ name: beeper
 globalArguments:
   baseUrl: http://127.0.0.1:23373
   accessToken: ${{ vault.get(default, BEEPER_ACCESS_TOKEN) }}
-  defaultChatID: "!room:example.local"
+  defaultChatID: "!room:example.com"
 ```
 
-Then verify connectivity:
+Verify connectivity and account bridge status:
 
 ```sh
 swamp behavior run beeper health
@@ -44,8 +41,8 @@ swamp behavior run beeper health
 
 ## Usage
 
-Send an alert from a workflow step. `chatID` falls back to
-`globalArguments.defaultChatID` when omitted:
+Send an alert from a workflow step (`chatID` falls back to
+`globalArguments.defaultChatID` when omitted):
 
 ```yaml
 # workflows/alert.yaml
@@ -58,49 +55,69 @@ steps:
       text: "Integration health check failed"
 ```
 
-Read the latest messages from a chat, or discover chat IDs with `listChats`:
+Common CLI operations:
 
 ```sh
-swamp behavior run beeper listChats
-swamp behavior run beeper listMessages --chatID '!room:example.local'
-swamp behavior run beeper checkToken
+# Discover unread primary chats or search across networks
+swamp behavior run beeper searchChats --inbox primary --unreadOnly true
+swamp behavior run beeper searchMessages --query 'incident' --chatType group
+
+# Inspect a chat, read messages, and acknowledge with a reaction
+swamp behavior run beeper getChat --chatID '!room:example.com'
+swamp behavior run beeper listMessages --chatID '!room:example.com'
+swamp behavior run beeper addReaction --messageID 'msg-42' --reactionKey '✅'
+
+# Broadcast and flush transient failures stored in the persistent outbox
+swamp behavior run beeper broadcast --chatIDs '["!a:example.com","!b:example.com"]' --text 'deploy done'
+swamp behavior run beeper flushQueue
 ```
 
 ## Methods
 
-- `health` — ping `/v1/accounts`, report reachability, latency, and per-account
-  connection status.
-- `listChats` — page through recent chats across all accounts.
-- `listMessages` — read recent messages from one chat (falls back to
-  `defaultChatID`).
-- `sendMessage` — send a text message, optionally as a reply.
-- `searchMessages` — search messages across chats via `/v1/messages/search`
-  (literal word match, filters for chats, accounts, sender, date range).
-- `broadcast` — send the same text to up to 50 chats; transient failures are
-  queued to the `outbox` resource when `queueOnFailure` is set.
-- `queueMessage` — stage a message in the `outbox` for later delivery.
-- `flushQueue` — deliver queued `outbox` entries (pass `pending` from the
-  outbox resource); failures stay queued with `lastError`.
-- `checkToken` — introspect the access token and report its expiry.
-
-```sh
-swamp behavior run beeper searchMessages --query 'dinner'
-swamp behavior run beeper broadcast --chatIDs '["!a:x","!b:x"]' --text 'deploy done'
-```
+| Method | Kind | Endpoint | Summary |
+| --- | --- | --- | --- |
+| `health` | `read` | `GET /v1/accounts` | Probe reachability, latency, and connected bridge counts. |
+| `listChats` | `list` | `GET /v1/chats` | Page through recent chats across all accounts (forward or backward). |
+| `searchChats` | `list` | `GET /v1/chats/search` | Search chats by query, inbox bucket, type, muted/unread state, label, or activity range. |
+| `getChat` | `read` | `GET /v1/chats/{chatID}` | Fetch full chat metadata, reminder state, and participants. |
+| `listMessages` | `list` | `GET /v1/chats/{chatID}/messages` | Read paginated message history from one chat. |
+| `searchMessages` | `list` | `GET /v1/messages/search` | Literal word search across chats with chat, account, `chatType`, sender, and date filters. |
+| `sendMessage` | `action` | `POST /v1/chats/{chatID}/messages` | Send a text message, optionally as a reply. |
+| `editMessage` | `action` | `PUT /v1/chats/{chatID}/messages/{messageID}` | Edit the text of an existing message. |
+| `deleteMessage` | `delete` | `DELETE /v1/chats/{chatID}/messages/{messageID}` | Delete a message by final ID (idempotent on 404). |
+| `addReaction` | `action` | `POST /v1/chats/{chatID}/messages/{messageID}/reactions` | Add an emoji or shortcode reaction to a message. |
+| `markChatRead` | `action` | `POST /v1/chats/{chatID}/read` | Mark a chat as read, optionally through a specific message ID. |
+| `archiveChat` | `action` | `POST /v1/chats/{chatID}/archive` | Archive (`archived: true`) or unarchive (`archived: false`) a chat. |
+| `setReminder` | `action` | `POST /v1/chats/{chatID}/reminders` | Set an ISO-8601 reminder on a chat. |
+| `clearReminder` | `delete` | `DELETE /v1/chats/{chatID}/reminders` | Clear an active chat reminder (idempotent on 404). |
+| `broadcast` | `action` | `POST /v1/chats/{chatID}/messages` | Send the same text to up to 50 chats; transient failures append to `outbox`. |
+| `queueMessage` | `action` | local resource | Append a message to the persistent `outbox` resource for later delivery. |
+| `flushQueue` | `action` | `POST /v1/chats/{chatID}/messages` | Deliver queued `outbox` entries (reads stored `outbox` when `pending` is omitted). |
+| `checkToken` | `read` | `POST /oauth/introspect` | Introspect the access token and report its status and expiry. |
 
 ## Workflows
 
-`workflows/workflow-poll-alerts.yaml` (`@gklijs/beeper-poll-alerts`) polls a
-chat, searches for a keyword, forwards a summary, and flushes queued retries —
-runnable documentation for wiring the behavior into a pipeline:
+`workflows/workflow-poll-alerts.yaml` (`@gklijs/beeper-poll-alerts`) runs
+`listMessages` and `searchMessages` in parallel, forwards a summary via
+`sendMessage`, and drains any earlier transient failures from the stored
+`outbox` with `flushQueue`.
 
 ## How it works
 
 The extension issues authenticated `Bearer` requests to the Beeper Desktop API
-and stores results as swamp resources (all timestamps are ISO-8601). `listChats`
-and `listMessages` follow the API's cursor pagination up to a configurable cap
-and set a `truncated` flag when the cap is reached; throttled requests (`429`)
-are retried honoring `Retry-After`.
+with a 15-second timeout wired to the swamp execution signal, storing results in
+non-colliding typed swamp resources (`health`, `chats`, `chats-search`,
+`chat-detail-<slug>`, `chat-<slug>`, `msg-<id>`, `msg-update-<id>`,
+`reaction-<id>`, `chat-action-<action>-<slug>`, `token`, `search`, `broadcast`,
+and `outbox`).
+
+- Paginated routes (`listChats`, `searchChats`, `listMessages`,
+  `searchMessages`) preserve both `"before"` and `"after"` cursor directions up
+  to a configurable cap and set `truncated` when capped.
+- Throttled read requests (`429`) retry automatically honoring `Retry-After`.
+- `queueMessage`, `broadcast` (`queueOnFailure: true`), and `flushQueue` share a
+  persistent `outbox` resource via `readResource("outbox")` so queued retries
+  accumulate safely instead of overwriting prior failures.
 
 Requirements and caveats:
 
